@@ -1,68 +1,84 @@
-# Multi-User-Automated-News-Scraper-Dispatcher
-A robust, multi-user automated news monitoring and delivery system.
+# Multi-User Automated News Scraper and Dispatcher
 
-Universal News Sentinel is a Python-based backend application designed to monitor news sources (currently BBC News), filter headlines based on individual user interests (keywords), and deliver personalized summaries directly to their email.
+This Python application reads BBC News headlines and emails each user a digest
+of articles that match their positive keywords. It fetches the headlines once
+per run and stores each user's article history in MySQL.
 
-The system uses a relational database to manage users and track notification history, ensuring that each user receives only fresh, relevant content.
+## Setup
 
-#Key Features
+You need Python 3.12 or later, a MySQL server, and a Gmail account configured
+for SMTP. Run the following commands from the repository root.
 
-->Multi-User Scalability: Manages individual profiles, keywords, and history for multiple users.
+### 1. Install the dependencies
 
-->Intelligent Filtering: Real-time headline scanning matched against custom user-defined keywords.
+```sh
+python -m pip install -r requirements.txt
+```
 
-->Duplicate Prevention: Tracks "seen news" in a MySQL database to avoid spamming users with the same content.
+### 2. Create the database
 
-->Automated SMTP Delivery: Formatted email alerts sent via Gmail's secure SMTP protocol.
+Open [SQL TABLES.txt](News_Scaper/SQL%20TABLES.txt) in your MySQL client and
+execute the file. The script creates and selects the `news_hunter` database
+and creates the `users`, `keywords`, `news`, and `seen_news` tables.
 
-->Secure Configuration: Uses environment variables (.env) for sensitive credentials.
+### 3. Configure the application
 
-#Tech Stack
+Create a `.env` file in the repository root and replace the example values with
+your own. Keep the file out of version control.
 
-->Language: Python 3.12+
+```dotenv
+DB_host=localhost
+DB_user=your_mysql_user
+DB_password=your_mysql_password
+DB_NAME=news_hunter
+BOT_sender_gmail=your_account@gmail.com
+BOT_sender_password=your_gmail_app_password
+```
 
-->Database: MySQL
+Existing installations can keep using `DB_database`. If both database name
+variables are set, `DB_database` takes precedence. The bot connects to Gmail
+SMTP on port 587 and uses STARTTLS.
 
-->Scraping: BeautifulSoup4 / Requests
+### 4. Add a user and keywords
 
-->Email: SMTP / MIME 
+Run these statements in the same MySQL session. Replace the example email
+address with the address that should receive the digest.
 
-->Environment: Python-dotenv
+```sql
+USE news_hunter;
 
-#Instalation and Setup
+INSERT INTO users (username, email)
+VALUES ('Example Reader', 'reader@example.com');
 
-1. Clone the repository
-2. Install dependencies
-3. Database Configuration
-the database structure is provided in the repository. To set up your MySQL instance:
+INSERT INTO keywords (user_id, keyword, preference)
+VALUES (LAST_INSERT_ID(), 'climate change', 2);
+```
 
-->Create a new database in your MySQL server.
+Preference `2` marks a positive keyword. The dispatcher uses case-insensitive
+substring matching against headlines. A keyword with preference `1` does not
+trigger a digest by itself.
 
-->Run the commands found in the schema.sql (or your filename) file to create the necessary tables (users, user_keywords, seen_news).
-4. Environment Variables
-Create a .env file in the root directory with your credentials:
-DB_HOST=localhost
-DB_USER=your_db_user
-DB_PASSWORD=your_db_password
-DB_NAME=your_db_name
-BOT_sender_gmail=your_email@gmail.com
-BOT_sender_password=your_app_password
+## Run the dispatcher
 
-#Usage
-Run the main bot engine: python main.pyw
+```sh
+python News_Scaper/main.pyw
+```
 
-The system will automatically scrape the latest news, cross-reference them with user preferences, and send email notifications for new matches.
+Each invocation runs one cycle and exits. For recurring delivery, schedule
+this command from the repository root using a system scheduler such as
+Windows Task Scheduler.
 
-#Dependencies
+Within a digest, articles are deduplicated by their normalized URLs. The bot
+also checks the user's saved history before sending. It records the digest's
+articles in one MySQL transaction after SMTP accepts the email. If that
+database write fails, a later run may send those articles again.
 
-Run de comand "pip install -r requirements.txt"
+## Run the tests
 
-Libraries included in requirements.txt:
+```sh
+python -m pip install pytest
+python -m pytest -q
+```
 
-->beautifulsoup4: For parsing HTML and extracting news.
-
-->requests: To handle HTTP connections to the news source.
-
-->mysql-connector-python: To communicate with your MySQL database.
-
-->python-dotenv: To securely load your credentials from the .env file.
+The test suite simulates BBC News, MySQL, and SMTP. It runs without a live
+database or email credentials.
