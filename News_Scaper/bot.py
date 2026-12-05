@@ -1,102 +1,122 @@
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from database import connect_database,get_all_users,get_seen_titles,get_keywords
-from scanner import runscaner,fetch_headlines,insert_seen_news
 import os
+import smtplib
+from collections.abc import Iterable
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+
+import mysql.connector
 from dotenv import load_dotenv
 
-connection = connect_database()
+from database import (
+    get_all_users,
+    get_positive_keywords,
+    get_seen_articles,
+    get_user_recipient,
+    insert_seen_news_batch,
+)
+from scanner import fetch_headlines, runscaner, unseen_articles
 
 load_dotenv()
 
+SMTP_TIMEOUT = 15
 
-def send_email(user_id,news_list):
-    #depois tem de ir para o .env
+
+def send_email(user_id: int, news_list: list[tuple[str, str]]) -> bool:
+    """Send an article digest to a user and report whether it succeeded."""
     sender_gmail = os.getenv("BOT_sender_gmail")
     sender_password = os.getenv("BOT_sender_password")
-    #gets the user name and email
-    cursor = connection.cursor(dictionary = True)
-    cursor.execute ("Select email,username from users where id = %s", (user_id,))
-    user_data = cursor.fetchone()
+    user_data = get_user_recipient(user_id)
 
     if not user_data:
-        print(f"user with id {user_id} not found")
-        return
-    
-    receiver_email = user_data['email']
-    user_name = user_data['username']
-
-    #configure bot
+        print(f"No email recipient available for user {user_id}")
+        return False
+    receiver_email = user_data["email"]
+    user_name = user_data["username"]
 
     msg = MIMEMultipart()
-    msg['From'] = sender_gmail
-    msg['To'] = receiver_email
-    msg['subject'] = f"user {user_name} has {len(news_list)} new news"
+    msg["From"] = sender_gmail
+    msg["To"] = receiver_email
+    msg["Subject"] = f"{user_name}, you have {len(news_list)} new articles"
 
-
-    text_body = "Here are fresh news\n"
-    for title,url in news_list:
+    text_body = "Here are your latest articles\n"
+    for title, url in news_list:
         text_body += f"-TITLE: {title}\n"
         text_body += f"LINK: {url}\n"
         text_body += "-" * 40 + "\n"
-    
-    text_body += "\nBot v1.0 - Engenharia"
+    text_body += "\nBot v1.0 - Engineering"
+    msg.attach(MIMEText(text_body, "plain"))
 
-    msg.attach(MIMEText(text_body,"plain"))
-
-    # send the email
-
+    accepted = False
     try:
-        with smtplib.SMTP("smtp.gmail.com", 587) as server:
-                server.starttls() # encrypt for security
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=SMTP_TIMEOUT) as server:
+            server.starttls()
+            server.login(sender_gmail, sender_password)
+            server.send_message(msg)
+            accepted = True
+    except Exception as error:
+        if accepted:
+            print(f"Error closing SMTP session after email acceptance: {error}")
+        else:
+            print(f"Error sending email: {error}")
 
-                #login
-                server.login(sender_gmail,sender_password)
+    return accepted
 
-                #send 
-                server.send_message(msg)
-    
-    except Exception as e:
-         print(f"error sending email {e}")
 
-def run_global_bot():
-    # 1. Busca as notícias na BBC uma única vez (eficiência!)
-    all_headlines = fetch_headlines() 
+def mark_news_as_seen(
+    user_id: int, news_list: Iterable[tuple[str, str]]
+) -> None:
+    """Record the articles sent to the given user."""
+    insert_seen_news_batch(user_id, news_list)
+
+
+def run_global_bot() -> None:
+    """Fetch headlines and send each user a digest of matching new articles."""
+    all_headlines = fetch_headlines()
     if not all_headlines:
-        print("BBC fora do ar ou sem notícias.")
+        print("No headlines available from BBC News.")
         return
 
-    # 2. Busca todos os clientes/utilizadores
-    users = get_all_users() 
+    users = get_all_users()
 
     for user in users:
-        u_id = user['id']
-        u_email = user['email']
-        print(f"--- Processando: {user['username']} ---")
+        user_id = user["id"]
+        user_email = user["email"]
+        print(f"--- Processing: {user['username']} ---")
 
-        # 3. Busca o que ESTE user já viu e o que ele quer
-        seen_titles = get_seen_titles(u_id)
-        user_keywords = get_keywords(u_id)
+        try:
+            history = get_seen_articles(user_id)
+        except mysql.connector.Error as error:
+            print(f"Could not load article history for {user['username']}: {error}")
+            continue
 
-        interesting_for_this_user = []
+        try:
+            positive_keywords = [
+                keyword.lower() for keyword in get_positive_keywords(user_id)
+            ]
+        except mysql.connector.Error as error:
+            print(
+                f"Could not load positive keywords for {user['username']}: {error}"
+            )
+            continue
 
-        # 4. Filtra as notícias para este user específico
-        for title, link in all_headlines:
-            # Verifica se alguma keyword do user está no título
-            # E verifica se ele ainda NÃO viu este título
-            is_match = any(k[0].lower() in title.lower() for k in user_keywords)
-            
-            if is_match and title not in seen_titles:
-                interesting_for_this_user.append((title, link))
+        matches = (
+            (title, link)
+            for title, link in all_headlines
+            if any(keyword in title.lower() for keyword in positive_keywords)
+        )
+        interesting_for_this_user = unseen_articles(matches, history)
 
-        # 5. Se houver novidades exclusivas para ele, envia!
         if interesting_for_this_user:
-            print(f"✅ found {len(interesting_for_this_user)} news {u_email}")
-            send_email(u_id, interesting_for_this_user)
-            
-            # 6. Regista que ele já as viu para não repetir no próximo ciclo
-            for title, link in interesting_for_this_user:
-                insert_seen_news(u_id, title, link)
+            print(
+                f"Found {len(interesting_for_this_user)} articles for {user_email}"
+            )
+            if send_email(user_id, interesting_for_this_user):
+                try:
+                    mark_news_as_seen(user_id, interesting_for_this_user)
+                except mysql.connector.Error as error:
+                    print(
+                        f"Could not save article history for {user['username']}: "
+                        f"{error}"
+                    )
         else:
-            print(f"😴 Sem novidades para {user['username']}.")
+            print(f"No new articles for {user['username']}.")
